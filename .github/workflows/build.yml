@@ -38,9 +38,7 @@ jobs:
           - { name: "Ubuntu arm64 gcc", os: ubuntu-24.04-arm, cxx: g++ }
           - { name: "Ubuntu arm64 clang", os: ubuntu-24.04-arm, cxx: clang++ }
           - { name: "macOS arm64", os: macos-latest, cxx: clang++ }
-          # macos-13 is retired, so jobs targeting it queue forever rather
-          # than failing. macos-15-intel is the current x86_64 image.
-          - { name: "macOS x86_64", os: macos-15-intel, cxx: clang++ }
+          - { name: "macOS x86_64", os: xcode-27, cxx: clang++, cmake_args: "-DCMAKE_OSX_ARCHITECTURES=x86_64" }
 
     steps:
       - uses: actions/checkout@v7
@@ -48,6 +46,7 @@ jobs:
           submodules: recursive
 
       - name: Install dependencies
+        if: matrix.config.os != 'xcode-27'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -57,9 +56,24 @@ jobs:
             brew install ninja zstd
           fi
 
+      # The image's Homebrew zstd is arm64; link the Intel tests to an Intel build.
+      - name: Build Intel zstd
+        if: matrix.config.os == 'xcode-27'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: |
+          prefix="$RUNNER_TEMP/zstd-intel"
+          brew unpack --destdir="$RUNNER_TEMP/src" zstd
+          cmake -S "$RUNNER_TEMP/src"/zstd-*/build/cmake -B "$RUNNER_TEMP/zstd-build" -GNinja \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_STATIC=OFF
+          cmake --build "$RUNNER_TEMP/zstd-build" --target install --parallel
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
+
       - name: Configure
         run: |
-          cmake -S . -B build -GNinja \
+          cmake -S . -B build -GNinja ${{ matrix.config.cmake_args }} \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.config.cxx }} \
             -DCMAKE_CXX_STANDARD=${{ matrix.std }} \
@@ -68,6 +82,12 @@ jobs:
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: Verify Intel test executable and zstd linkage
+        if: matrix.config.os == 'xcode-27'
+        run: |
+          lipo -archs build/uvfs_tests | grep -Ex 'x86_64[[:space:]]*'
+          otool -L build/uvfs_tests | grep 'libzstd\.'
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
